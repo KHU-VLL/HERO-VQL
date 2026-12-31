@@ -91,16 +91,44 @@ def compute_sious_for_positives(all_preds: dict[str, list[ResponseTrack]], all_p
 
 def compute_average_precision_dict(
     ious: np.ndarray,  # [N_samples]
-    thresholds: np.ndarray | list[float] = np.array([.25, .5, .75, .95])
+    thresholds: np.ndarray | list[float] = np.array([.25, .5, .75, .95]),
+    scores: np.ndarray | None = None,
 ):
-    num_samples = ious.shape[0]
+    """Top-one detections per query, with confidence-ranked interpolated AP.
+
+    The Ego4D detection metrics rank by decreasing confidence and use the
+    VOC precision envelope. For equal confidence scores, evaluate only at
+    the end of each tie group: there is no confidence threshold separating
+    those predictions. This removes arbitrary query-ID dependence (the
+    submission writer currently emits the same score for all tracks).
+    With no scores supplied, the caller's order is an explicit ranking.
+    """
+    ious = np.asarray(ious)
+    if ious.ndim != 1 or ious.size == 0:
+        raise ValueError("AP requires a nonempty one-dimensional IoU array")
+    num_samples = ious.size
+    if not np.isfinite(ious).all():
+        raise ValueError("AP requires finite IoUs")
+    if scores is None:
+        group_ends = np.arange(num_samples)
+    else:
+        scores = np.asarray(scores, dtype=float)
+        if scores.shape != ious.shape or not np.isfinite(scores).all():
+            raise ValueError("AP requires one finite score per detection")
+        order = np.argsort(-scores, kind="stable")
+        ious, scores = ious[order], scores[order]
+        group_ends = np.flatnonzero(np.r_[scores[:-1] != scores[1:], True])
+
     thresholds = np.array(thresholds)
-    tp = ious >= thresholds[..., None]  # [N_ths, N_samples]
-    precisions = tp.cumsum(axis=1) / np.arange(1, num_samples + 1)  # [N_ths, N_samples], increasing and decreasing
-    recalls = tp.cumsum(axis=1) / num_samples  # [N_ths, N_samples], increasing
-    rec_diffs = np.diff(recalls, prepend=0, axis=1)  # [N_ths, N_samples]
-    aps = (precisions * rec_diffs).sum(axis=1)  # [N_ths]
-    f1s = 2 * precisions * recalls / (precisions + recalls + 1e-8)  # [N_ths, N_samples]
+    tp = ious >= thresholds[..., None]
+    cumulative_tp = tp.cumsum(axis=1)[:, group_ends]
+    precisions = cumulative_tp / (group_ends + 1)
+    recalls = cumulative_tp / num_samples
+    rec_diffs = np.diff(recalls, prepend=0, axis=1)
+    # VOC 2011 / Ego4D: the precision envelope is non-increasing.
+    precision_envelope = np.maximum.accumulate(precisions[:, ::-1], axis=1)[:, ::-1]
+    aps = (precision_envelope * rec_diffs).sum(axis=1)
+    f1s = 2 * precisions * recalls / (precisions + recalls + 1e-8)  # [N_ths, N_groups]
     return {
         'mAP': aps.mean(),
         'APs': [{'threshold': th, 'AP': ap} for th, ap in zip(thresholds, aps)],
@@ -164,30 +192,41 @@ def get_metrics_vq2d(p_ann_flat, p_pred):
     mul = input_area / input_area_base
     subset_max_bbox_area_ranges = {k: (mul*v[0], mul*v[1]) for k, v in subset_max_bbox_area_ranges_base.items()}
 
-    # theoretically, python >3.5 dicts keep insertion order but sort it for safety
-    all_quids_in_order = sorted(set(quid2pos.keys()))
+    # Keep identifiers only for alignment, not for confidence ranking.
+    all_quids_in_order = sorted(quid2pos)
     tious_arr = np.array([tious[quid] for quid in all_quids_in_order])
     stious_arr = np.array([stious[quid] for quid in all_quids_in_order])
-    all_sious_arr = np.array([all_sious[quid] for quid in all_quids_in_order], dtype=list)  # flattened
-    all_max_areas_arr = np.array([all_max_areas[quid] for quid in all_quids_in_order], dtype=list)  # flattened
+    scores_arr = np.array([
+        max(quid2pred[quid], key=lambda rt: rt.score).score for quid in all_quids_in_order
+    ], dtype=float)
+    all_max_areas_arr = np.array([all_max_areas[quid] for quid in all_quids_in_order])
 
     subset_metrics = {}
     for subset_name, (lbd, ubd) in subset_max_bbox_area_ranges.items():
         max_area_mask = (lbd <= all_max_areas_arr) & (all_max_areas_arr < ubd)
-        tap_dict = compute_average_precision_dict(tious_arr[max_area_mask])
-        stap_dict = compute_average_precision_dict(stious_arr[max_area_mask])
-        sap_dict = compute_average_precision_dict(np.array(sum(all_sious_arr[max_area_mask], [])), thresholds=[.5])
-        succ_dict = compute_average_precision_dict(stious_arr[max_area_mask], thresholds=[.05])
-        rec_dict = compute_average_precision_dict(tious_arr[max_area_mask], thresholds=[.3, .5])
+        if not max_area_mask.any():
+            # As in Ego4D, an empty size category has no defined metrics.
+            continue
+        subset_tious = tious_arr[max_area_mask]
+        subset_stious = stious_arr[max_area_mask]
+        subset_scores = scores_arr[max_area_mask]
+        tap_dict = compute_average_precision_dict(subset_tious, scores=subset_scores)
+        stap_dict = compute_average_precision_dict(subset_stious, scores=subset_scores)
+        # Recovery is the proportion of GT frames recovered, not an AP.
+        # Explicit flattening also works when every track has the same length.
+        subset_sious = np.array([
+            siou for quid, include in zip(all_quids_in_order, max_area_mask)
+            if include for siou in all_sious[quid]
+        ])
 
         tap = tap_dict['mAP']
         tap25 = tap_dict['APs'][0]["AP"]
         stap = stap_dict['mAP']
         stap25 = stap_dict['APs'][0]["AP"]
-        rec = sap_dict['recalls'][-1, -1]
-        succ = succ_dict['precisions'][-1, -1]
-        r1_03 = rec_dict['recalls'][0, -1]
-        r1_05 = rec_dict['recalls'][1, -1]
+        rec = (subset_sious >= .5).mean()
+        succ = (subset_stious >= .05).mean()
+        r1_03 = (subset_tious >= .3).mean()
+        r1_05 = (subset_tious >= .5).mean()
 
         subset_metrics[subset_name] = {
             'subset_info': {
